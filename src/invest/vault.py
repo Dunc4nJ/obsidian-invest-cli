@@ -46,6 +46,6 @@ def sector_path(vault: Path, sector: str) -> Path:
         raise FileNotFoundError(
             f"Sector '{sector}' does not exist. "
             f"Existing sectors: {', '.join(existing)}. "
-            f"Create the sector folder manually after discussing with the user."
+            f"Create with `invest add-sector '{sector}'` after discussing with the user."
         )
     return p

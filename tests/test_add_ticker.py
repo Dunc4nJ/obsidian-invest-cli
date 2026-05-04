@@ -127,3 +127,45 @@ def test_fail_fast_on_invalid_spec_no_partial_writes(temp_vault: Path) -> None:
         run(specs, temp_vault, dry_run=False, json_output=False)
     photonics = temp_vault / "Investing" / "Photonics"
     assert not (photonics / "Lumentum (LITE)").exists()
+
+
+def test_invalid_ticker_char_rejected(temp_vault: Path) -> None:
+    """Filesystem-invalid chars in ticker should fail validation."""
+    with pytest.raises(ValueError, match="Invalid ticker"):
+        validate(_spec(ticker="BAD:CHAR"), temp_vault)
+    with pytest.raises(ValueError, match="Invalid ticker"):
+        validate(_spec(ticker="LIT*E"), temp_vault)
+
+
+def test_invalid_name_char_rejected(temp_vault: Path) -> None:
+    """Filesystem-invalid chars in name should fail validation."""
+    with pytest.raises(ValueError, match="Invalid name"):
+        validate(_spec(name="Bad:Name"), temp_vault)
+
+
+def test_batch_rejects_duplicate_specs_no_partial_writes(temp_vault: Path) -> None:
+    """Two specs with the same (sector, folder name) should raise before writes."""
+    specs = [
+        _spec("LITE", "Lumentum"),
+        _spec("COHR", "Coherent"),
+        _spec("LITE", "Lumentum"),  # duplicate of specs[0]
+    ]
+    with pytest.raises(ValueError, match="Duplicate"):
+        run(specs, temp_vault, dry_run=False, json_output=False)
+    photonics = temp_vault / "Investing" / "Photonics"
+    # Neither spec written — fail-fast before create_one loop
+    assert not (photonics / "Lumentum (LITE)").exists()
+    assert not (photonics / "Coherent (COHR)").exists()
+
+
+def test_batch_rejects_duplicate_folder_name_diff_ticker(temp_vault: Path) -> None:
+    """Same name, diff ticker still produces same folder name → collision."""
+    specs = [
+        _spec("LITE", "Lumentum"),
+        _spec("LITE2", "Lumentum"),  # same name, diff ticker → "Lumentum (LITE2)"
+    ]
+    # Different folder names — should NOT raise
+    run(specs, temp_vault, dry_run=False, json_output=False)
+    photonics = temp_vault / "Investing" / "Photonics"
+    assert (photonics / "Lumentum (LITE)").exists()
+    assert (photonics / "Lumentum (LITE2)").exists()

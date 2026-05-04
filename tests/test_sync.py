@@ -2,9 +2,11 @@
 
 from pathlib import Path
 
+import pytest
+
 from invest.commands.add_ticker import TickerSpec
 from invest.commands.add_ticker import run as add_run
-from invest.commands.sync import run as sync_run
+from invest.commands.sync import Change, run as sync_run
 from invest.commands.sync import sync_hub, sync_root, sync_sector
 
 
@@ -32,11 +34,11 @@ def test_sync_hub_lists_notes_and_excludes_self(temp_vault: Path) -> None:
     assert "[[Lumentum (LITE)]]" not in hub_text
 
 
-def test_sync_hub_missing_hub_returns_false(temp_vault: Path) -> None:
+def test_sync_hub_missing_hub_returns_empty(temp_vault: Path) -> None:
     folder = temp_vault / "Investing" / "Photonics" / "Lumentum (LITE)"
     folder.mkdir(parents=True)
     # No hub written
-    assert sync_hub(folder, dry_run=False) is False
+    assert sync_hub(folder, dry_run=False) == []
 
 
 def test_sync_sector_companies_alphabetical(temp_vault: Path) -> None:
@@ -179,3 +181,119 @@ def test_sync_handles_missing_hub_gracefully(temp_vault: Path) -> None:
         temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
     ).read_text()
     assert "[[Orphan (ORPH)]]" not in moc
+
+
+# --- Dry-run output tests --------------------------------------------------
+
+
+def test_dry_run_reports_no_changes_for_clean_vault(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fixture vault is in-sync at start; dry-run should report no changes."""
+    sync_run(temp_vault, sector_filter=None, dry_run=True)
+    out = capsys.readouterr().out
+    assert "[DRY-RUN] No changes." in out
+
+
+def test_dry_run_lists_changed_paths(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Drop a research note and verify dry-run output names the file + the new entry."""
+    (
+        temp_vault / "Investing" / "Photonics" / "Research" / "Goldman 2026 cheat sheet.md"
+    ).write_text("# x\n")
+    capsys.readouterr()  # discard fixture-time output
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=True)
+    out = capsys.readouterr().out
+    assert "would change" in out
+    assert "moc - Photonics.md" in out
+    assert "+- [[Goldman 2026 cheat sheet]]" in out
+
+
+def test_dry_run_diff_format_has_unified_diff_headers(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Dry-run output should include unified-diff style --- / +++ headers."""
+    (
+        temp_vault / "Investing" / "Photonics" / "Research" / "note.md"
+    ).write_text("# x\n")
+    capsys.readouterr()
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=True)
+    out = capsys.readouterr().out
+    assert "--- " in out
+    assert "+++ " in out
+    assert "@@ " in out
+
+
+def test_dry_run_clean_after_real_sync(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """After a real sync, a subsequent dry-run should report no changes
+    (regression guard for content-aware comparison in _update_file)."""
+    _add(temp_vault, "LITE", "Lumentum")
+    capsys.readouterr()
+    sync_run(temp_vault, sector_filter=None, dry_run=True)
+    out = capsys.readouterr().out
+    assert "[DRY-RUN] No changes." in out
+
+
+def test_dry_run_makes_no_writes_but_reports(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Dry-run must not mutate disk even when changes exist."""
+    research = temp_vault / "Investing" / "Photonics" / "Research"
+    (research / "new note.md").write_text("# x\n")
+    moc_path = temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    before_text = moc_path.read_text()
+    before_mtime = moc_path.stat().st_mtime_ns
+    capsys.readouterr()
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=True)
+    out = capsys.readouterr().out
+    assert "would change" in out
+    assert moc_path.read_text() == before_text
+    assert moc_path.stat().st_mtime_ns == before_mtime
+
+
+def test_change_record_diff_method() -> None:
+    c = Change(
+        path=Path("/vault/Investing/moc - Investing.md"),
+        before="A\nB\nC\n",
+        after="A\nB2\nC\n",
+    )
+    diff = c.diff()
+    assert "-B" in diff
+    assert "+B2" in diff
+    assert "moc - Investing.md" in diff
+
+
+def test_change_record_diff_relative_to_vault() -> None:
+    """diff(vault=...) should produce a vault-relative path label."""
+    c = Change(
+        path=Path("/vault/Investing/moc - Investing.md"),
+        before="A\n",
+        after="B\n",
+    )
+    diff = c.diff(vault=Path("/vault"))
+    assert "Investing/moc - Investing.md" in diff
+    assert "/vault/Investing" not in diff
+
+
+def test_non_dry_run_reports_change_count(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real sync should print 'change(s) written' summary."""
+    (
+        temp_vault / "Investing" / "Photonics" / "Research" / "note.md"
+    ).write_text("# x\n")
+    capsys.readouterr()
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    out = capsys.readouterr().out
+    assert "change(s) written" in out
+
+
+def test_non_dry_run_clean_vault_reports_no_changes(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sync_run(temp_vault, sector_filter=None, dry_run=False)
+    out = capsys.readouterr().out
+    assert "no changes" in out

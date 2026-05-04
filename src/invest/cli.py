@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from .commands import add_ticker, sync as sync_cmd
+from .commands import add_sector, add_ticker, sync as sync_cmd
 from .vault import find_vault
 
 
@@ -32,6 +32,21 @@ def _build_parser() -> argparse.ArgumentParser:
     add.add_argument("--vault", type=Path, help="Override vault auto-detection")
     add.add_argument("--dry-run", action="store_true", help="Print planned actions, write nothing")
     add.add_argument("--json", action="store_true", help="Emit machine-readable result on stdout")
+
+    sec = sub.add_parser(
+        "add-sector",
+        help="Create a sector folder + sector MOC + Research/ subfolder.",
+    )
+    sec.add_argument("name", nargs="?", help="Sector folder name (e.g., Energy)")
+    sec.add_argument("--description", help="Optional 1-2 sentence context for the sector MOC")
+    sec.add_argument(
+        "--batch",
+        action="store_true",
+        help="Read JSON array of specs from stdin",
+    )
+    sec.add_argument("--vault", type=Path, help="Override vault auto-detection")
+    sec.add_argument("--dry-run", action="store_true", help="Print planned actions, write nothing")
+    sec.add_argument("--json", action="store_true", help="Emit machine-readable result on stdout")
 
     syn = sub.add_parser(
         "sync",
@@ -65,6 +80,18 @@ def main(argv: list[str] | None = None) -> int:
                 )
             ]
         return add_ticker.run(specs, vault, args.dry_run, args.json)
+
+    if args.cmd == "add-sector":
+        if args.batch:
+            payload = json.load(sys.stdin)
+            if not isinstance(payload, list):
+                parser.error("--batch expects a JSON array on stdin")
+            sector_specs = [add_sector.SectorSpec(**s) for s in payload]
+        else:
+            if not args.name:
+                parser.error("name required without --batch")
+            sector_specs = [add_sector.SectorSpec(args.name, args.description)]
+        return add_sector.run(sector_specs, vault, args.dry_run, args.json)
 
     if args.cmd == "sync":
         return sync_cmd.run(vault, args.sector, args.dry_run)

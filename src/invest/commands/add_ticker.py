@@ -113,6 +113,19 @@ def run(specs: list[TickerSpec], vault: Path, dry_run: bool, json_output: bool) 
     for s in specs:
         validate(s, vault)
 
+    # Reject duplicate folder targets within the same batch.
+    # Two specs with the same (sector, folder_name) would race to create the
+    # same directory and silently overwrite each other's hub MOCs.
+    seen: dict[tuple[str, str], int] = {}
+    for i, s in enumerate(specs):
+        key = (s.sector, naming.folder_name(s.name, s.ticker))
+        if key in seen:
+            raise ValueError(
+                f"Duplicate spec for {key[0]}/{key[1]}: "
+                f"specs[{seen[key]}] and specs[{i}]"
+            )
+        seen[key] = i
+
     results = [create_one(s, vault, dry_run) for s in specs]
 
     # Only sync sectors where something was actually created or repaired.
@@ -123,18 +136,41 @@ def run(specs: list[TickerSpec], vault: Path, dry_run: bool, json_output: bool) 
         {s.sector for s, r in zip(specs, results) if r["action"] in mutating_actions}
     )
 
+    # In dry-run mode, ticker folders pending creation aren't on disk yet,
+    # so sync_sector wouldn't include them in its computed company list.
+    # Pass them as extra_companies per sector to surface a faithful preview.
+    extra_companies_by_sector: dict[str, list[str]] = {}
+    if dry_run:
+        for s, r in zip(specs, results):
+            if r["action"] in mutating_actions:
+                extra_companies_by_sector.setdefault(s.sector, []).append(
+                    naming.folder_name(s.name, s.ticker)
+                )
+
+    diffs: list[sync_cmd.Change] = []
     if affected_sectors:
         for sector in affected_sectors:
-            sync_cmd.sync_sector(vault, sector, dry_run=dry_run)
-        sync_cmd.sync_root(vault, dry_run=dry_run)
+            diffs.extend(
+                sync_cmd.sync_sector(
+                    vault,
+                    sector,
+                    dry_run=dry_run,
+                    extra_companies=extra_companies_by_sector.get(sector),
+                )
+            )
+        diffs.extend(sync_cmd.sync_root(vault, dry_run=dry_run))
 
     if json_output:
-        print(
-            json.dumps(
-                {"results": results, "synced_sectors": affected_sectors},
-                indent=2,
-            )
-        )
+        payload: dict = {
+            "results": results,
+            "synced_sectors": affected_sectors,
+        }
+        if dry_run and diffs:
+            payload["diffs"] = [
+                {"path": str(c.path.relative_to(vault)), "diff": c.diff(vault=vault)}
+                for c in diffs
+            ]
+        print(json.dumps(payload, indent=2))
     else:
         for r in results:
             line = f"{r['action']:>14}: {r['path']}"
@@ -143,4 +179,10 @@ def run(specs: list[TickerSpec], vault: Path, dry_run: bool, json_output: bool) 
             print(line)
         if affected_sectors:
             print(f"Synced sectors: {', '.join(affected_sectors)}")
+        if dry_run and diffs:
+            print()
+            print(f"[DRY-RUN] {len(diffs)} file(s) would also change:")
+            print()
+            for c in diffs:
+                print(c.diff(vault=vault))
     return 0
