@@ -169,3 +169,112 @@ def test_batch_rejects_duplicate_folder_name_diff_ticker(temp_vault: Path) -> No
     photonics = temp_vault / "Investing" / "Photonics"
     assert (photonics / "Lumentum (LITE)").exists()
     assert (photonics / "Lumentum (LITE2)").exists()
+
+
+# --- Sub-sector handling ---------------------------------------------------
+
+
+def _declare_photonics_subsectors(temp_vault: Path, subsectors: list[str]) -> None:
+    """Rewrite Photonics MOC to declare a `subsectors:` allowed list."""
+    moc_path = temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    sub_lines = "\n".join(f"  - {s}" for s in subsectors)
+    moc_path.write_text(
+        f"---\ntype: moc\nsubsectors:\n{sub_lines}\n---\n\n"
+        "# Photonics\n\n"
+        "Sector description for Photonics.\n\n"
+        "## Companies\n\n_(none yet)_\n\n"
+        "## Research\n\n_(none yet)_\n",
+        encoding="utf-8",
+    )
+
+
+def test_add_ticker_with_subsectors_writes_field(temp_vault: Path) -> None:
+    _declare_photonics_subsectors(temp_vault, ["Lasers", "Foundries"])
+    spec = TickerSpec(
+        ticker="LITE",
+        name="Lumentum",
+        sector="Photonics",
+        subsectors=["Lasers"],
+    )
+    run([spec], temp_vault, dry_run=False, json_output=False)
+    hub = (
+        temp_vault
+        / "Investing"
+        / "Photonics"
+        / "Lumentum (LITE)"
+        / "Lumentum (LITE).md"
+    )
+    fm, _ = parse(hub.read_text())
+    assert fm.get("subsectors") == ["Lasers"]
+
+
+def test_add_ticker_validates_subsectors_against_sector_moc(
+    temp_vault: Path,
+) -> None:
+    _declare_photonics_subsectors(temp_vault, ["Lasers", "Foundries"])
+    spec = TickerSpec(
+        ticker="LITE",
+        name="Lumentum",
+        sector="Photonics",
+        subsectors=["Lazers"],  # typo
+    )
+    with pytest.raises(ValueError) as exc:
+        validate(spec, temp_vault)
+    msg = str(exc.value)
+    assert "Lazers" in msg
+    # Allowed list surfaces in the message
+    assert "Lasers" in msg
+    assert "Foundries" in msg
+    # Fuzzy suggestion present
+    assert "did you mean" in msg.lower()
+
+
+def test_ticker_spec_coerces_string_subsectors_to_list() -> None:
+    """Batch JSON might pass `subsectors: "Lasers"` (single string instead of
+    list). __post_init__ should coerce to a single-element list rather than
+    silently iterating the string by characters during validation."""
+    spec = TickerSpec(
+        ticker="LITE",
+        name="Lumentum",
+        sector="Photonics",
+        subsectors="Lasers",  # type: ignore[arg-type]
+    )
+    assert spec.subsectors == ["Lasers"]
+
+
+def test_ticker_spec_rejects_non_list_non_string_subsectors() -> None:
+    """Anything that's not a list or string should raise at construction."""
+    with pytest.raises(TypeError, match="subsectors must be"):
+        TickerSpec(
+            ticker="LITE",
+            name="Lumentum",
+            sector="Photonics",
+            subsectors={"Lasers": True},  # type: ignore[arg-type]
+        )
+
+
+def test_add_ticker_subsectors_optional(temp_vault: Path) -> None:
+    """Missing subsectors arg → no field on hub; sync renders under
+    ### Uncategorized when sector has subsectors declared."""
+    _declare_photonics_subsectors(temp_vault, ["Lasers"])
+    spec = TickerSpec(
+        ticker="AVGO",
+        name="Broadcom",
+        sector="Photonics",
+        # subsectors omitted
+    )
+    run([spec], temp_vault, dry_run=False, json_output=False)
+    hub = (
+        temp_vault
+        / "Investing"
+        / "Photonics"
+        / "Broadcom (AVGO)"
+        / "Broadcom (AVGO).md"
+    )
+    fm, _ = parse(hub.read_text())
+    assert "subsectors" not in fm
+    moc = (
+        temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    ).read_text()
+    assert "### Uncategorized" in moc
+    assert "[[Broadcom (AVGO)]]" in moc

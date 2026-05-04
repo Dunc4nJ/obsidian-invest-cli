@@ -25,6 +25,14 @@ def _build_parser() -> argparse.ArgumentParser:
     add.add_argument("--sector", help="Sector folder name (must already exist)")
     add.add_argument("--description", help="Optional 1-2 sentence context for the hub")
     add.add_argument(
+        "--subsectors",
+        help=(
+            "Comma-separated subsectors (e.g., 'Lasers,Optical components & engines'). "
+            "Each value must be in the parent sector MOC's `subsectors:` allowed list. "
+            "Optional; if omitted the hub renders under ### Uncategorized."
+        ),
+    )
+    add.add_argument(
         "--batch",
         action="store_true",
         help="Read JSON array of specs from stdin",
@@ -74,9 +82,18 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if not (args.ticker and args.name and args.sector):
                 parser.error("ticker, --name, --sector required without --batch")
+            subsectors = (
+                [s.strip() for s in args.subsectors.split(",") if s.strip()]
+                if args.subsectors
+                else None
+            )
             specs = [
                 add_ticker.TickerSpec(
-                    args.ticker, args.name, args.sector, args.description
+                    args.ticker,
+                    args.name,
+                    args.sector,
+                    args.description,
+                    subsectors=subsectors,
                 )
             ]
         return add_ticker.run(specs, vault, args.dry_run, args.json)

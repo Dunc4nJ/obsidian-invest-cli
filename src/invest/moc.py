@@ -80,3 +80,58 @@ def replace_managed_sections(text: str, updates: dict[str, list[str]]) -> str:
         lines.extend(format_section_body(items))
 
     return "\n".join(lines)
+
+
+def format_grouped_section_body(
+    groups: list[tuple[str, list[str]]],
+    placeholder: str = "_(none yet)_",
+) -> list[str]:
+    """Lines that should appear AFTER the H2 heading for a grouped section.
+
+    Each group is (subsection_heading, items). Renders as a sequence of
+    H3 sub-sections, each with bulleted wiki-link items. Empty groups
+    (items=[]) are skipped — their heading is not rendered.
+
+    If ALL groups are empty (or the groups list itself is empty), emits
+    a single placeholder line (matching the flat-section convention).
+    """
+    non_empty = [(h, items) for h, items in groups if items]
+    if not non_empty:
+        return ["", placeholder, ""]
+    out: list[str] = []
+    for heading, items in non_empty:
+        out.append("")
+        out.append(f"### {heading}")
+        out.append("")
+        for it in items:
+            out.append(f"- [[{it}]]")
+    out.append("")
+    return out
+
+
+def replace_grouped_section(
+    text: str,
+    heading: str,
+    groups: list[tuple[str, list[str]]],
+) -> str:
+    """Replace the body of an H2 section with a grouped (H3) layout.
+
+    The H2 heading itself is preserved (or appended if missing). Body becomes
+    a series of H3 sub-sections with bulleted items. Empty sub-sections are
+    skipped. Other content in the file is preserved verbatim.
+    """
+    lines = text.split("\n")
+    body = format_grouped_section_body(groups)
+    sec = find_section(lines, heading)
+    if sec is None:
+        if lines and lines[-1] != "":
+            lines.append("")
+        lines.append(f"## {heading}")
+        lines.extend(body)
+    else:
+        new_body = body[:]
+        if sec.end_line < len(lines):
+            if new_body and new_body[-1] != "":
+                new_body.append("")
+        lines[sec.start_line + 1 : sec.end_line] = new_body
+    return "\n".join(lines)

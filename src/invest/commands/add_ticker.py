@@ -1,5 +1,6 @@
 """`invest add-ticker` — atomic ticker folder + hub MOC creation."""
 
+import difflib
 import json
 from dataclasses import dataclass
 from datetime import date
@@ -16,6 +17,26 @@ class TickerSpec:
     name: str
     sector: str
     description: str | None = None
+    # Optional list of subsectors. If provided, every value must be in the
+    # parent sector MOC's `subsectors:` allowed list (validated at create time).
+    # If omitted, the new hub renders under `### Uncategorized` until a
+    # subsectors: field is added.
+    subsectors: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        # Defensive coercion for batch JSON: a single string `"Lasers"` is
+        # accepted and promoted to `["Lasers"]`. This guards against the
+        # silent-bug case where iterating a bare string would walk characters.
+        # Anything else non-list non-None is a hard error.
+        if self.subsectors is None or isinstance(self.subsectors, list):
+            return
+        if isinstance(self.subsectors, str):
+            self.subsectors = [self.subsectors]
+            return
+        raise TypeError(
+            f"subsectors must be a list[str] or a single string, "
+            f"got {type(self.subsectors).__name__}: {self.subsectors!r}"
+        )
 
 
 def hub_stub(spec: TickerSpec) -> str:
@@ -24,13 +45,16 @@ def hub_stub(spec: TickerSpec) -> str:
         if spec.description
         else f"{spec.name} ({spec.ticker}) — hub"
     )
-    fm = {
+    fm: dict = {
         # Pass the date object (not .isoformat()) so YAML emits it as an
         # unquoted date literal, matching the rest of the vault.
         "created": date.today(),
         "description": fm_description,
         "type": "moc",
     }
+    if spec.subsectors:
+        # Materialize a fresh list so callers can't mutate the spec after rendering.
+        fm["subsectors"] = list(spec.subsectors)
     body_parts = [
         "",
         f"# {spec.name} ({spec.ticker})",
@@ -54,7 +78,41 @@ def validate(spec: TickerSpec, vault: Path) -> None:
         raise ValueError(f"Invalid ticker: {spec.ticker!r}")
     if not naming.is_valid_name(spec.name):
         raise ValueError(f"Invalid name: {spec.name!r}")
-    vault_mod.sector_path(vault, spec.sector)  # raises if missing
+    sector_dir = vault_mod.sector_path(vault, spec.sector)  # raises if missing
+
+    if spec.subsectors:
+        moc_path = sector_dir / f"moc - {spec.sector}.md"
+        allowed = sync_cmd.parse_subsectors_from_sector_moc(moc_path)
+        if not allowed:
+            raise ValueError(
+                f"Cannot use --subsectors: sector '{spec.sector}' has no subsectors "
+                f"declared in {moc_path.name}. Add a 'subsectors:' list to that "
+                f"file's frontmatter first, or omit --subsectors (the hub will land "
+                f"in ### Uncategorized until categorized)."
+            )
+        allowed_set = set(allowed)
+        bad = [s for s in spec.subsectors if s not in allowed_set]
+        if not bad:
+            return
+        # Build a message in the spirit of the sync error format, adapted for
+        # add-ticker (the hub doesn't exist on disk yet).
+        allowed_block = "\n".join(f"  - {a}" for a in allowed)
+        suggestion_lines: list[str] = []
+        for b in bad:
+            m = difflib.get_close_matches(b, allowed, n=1, cutoff=0.6)
+            if m:
+                suggestion_lines.append(f"  '{b}' → did you mean '{m[0]}'?")
+        suggestion_block = (
+            "\n\nSuggestions:\n" + "\n".join(suggestion_lines)
+            if suggestion_lines
+            else ""
+        )
+        raise ValueError(
+            f"Invalid subsector(s) for {spec.sector}: {bad}\n\n"
+            f"Allowed subsectors for {spec.sector}:\n{allowed_block}"
+            f"{suggestion_block}\n\n"
+            f"Fix: pick from the allowed list, or extend it in {moc_path.name}."
+        )
 
 
 def _write_atomic(path: Path, text: str) -> None:

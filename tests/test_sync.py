@@ -297,3 +297,262 @@ def test_non_dry_run_clean_vault_reports_no_changes(
     sync_run(temp_vault, sector_filter=None, dry_run=False)
     out = capsys.readouterr().out
     assert "no changes" in out
+
+
+# --- Sub-sector grouping ---------------------------------------------------
+
+
+def _declare_subsectors(
+    temp_vault: Path, sector: str, subsectors: list[str]
+) -> Path:
+    """Rewrite a sector MOC's frontmatter to declare a `subsectors:` list.
+
+    Returns the moc path. Body is preserved unchanged.
+    """
+    moc_path = temp_vault / "Investing" / sector / f"moc - {sector}.md"
+    text = moc_path.read_text()
+    # Build a YAML block that lists subsectors. We re-emit as a new file —
+    # the fixture's frontmatter is just `type: moc`.
+    sub_lines = "\n".join(f"  - {s}" for s in subsectors)
+    new = (
+        f"---\ntype: moc\nsubsectors:\n{sub_lines}\n---\n\n"
+        f"# {sector}\n\n"
+        f"Sector description for {sector}.\n\n"
+        "## Companies\n\n_(none yet)_\n\n"
+        "## Research\n\n_(none yet)_\n"
+    )
+    # Sanity: mirrors the fixture body shape so the only delta is frontmatter.
+    assert "## Companies" in text  # fixture invariant
+    moc_path.write_text(new, encoding="utf-8")
+    return moc_path
+
+
+def _add_with_subs(
+    temp_vault: Path,
+    ticker: str,
+    name: str,
+    subsectors: list[str] | None,
+    sector: str = "Photonics",
+) -> None:
+    add_run(
+        [
+            TickerSpec(
+                ticker=ticker,
+                name=name,
+                sector=sector,
+                subsectors=subsectors,
+            )
+        ],
+        temp_vault,
+        dry_run=False,
+        json_output=False,
+    )
+
+
+def test_sync_renders_grouped_when_sector_declares_subsectors(
+    temp_vault: Path,
+) -> None:
+    _declare_subsectors(temp_vault, "Photonics", ["Lasers", "Foundries"])
+    _add_with_subs(temp_vault, "LITE", "Lumentum", ["Lasers"])
+    _add_with_subs(temp_vault, "TSEM", "Tower Semiconductor", ["Foundries"])
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    moc = (
+        temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    ).read_text()
+    assert "### Lasers" in moc
+    assert "### Foundries" in moc
+    assert "[[Lumentum (LITE)]]" in moc
+    assert "[[Tower Semiconductor (TSEM)]]" in moc
+
+
+def test_sync_renders_flat_when_sector_lacks_subsectors(
+    temp_vault: Path,
+) -> None:
+    """No `subsectors:` in sector MOC frontmatter → existing flat behavior."""
+    _add(temp_vault, "LITE", "Lumentum")
+    _add(temp_vault, "AVGO", "Broadcom")
+    moc = (
+        temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    ).read_text()
+    assert "### " not in moc  # no H3 sub-headings rendered
+    assert "[[Broadcom (AVGO)]]" in moc
+    assert "[[Lumentum (LITE)]]" in moc
+
+
+def test_sync_subsection_order_follows_sector_moc(temp_vault: Path) -> None:
+    """Sub-section render order matches the sector MOC's declared order,
+    not alphabetical."""
+    _declare_subsectors(temp_vault, "Photonics", ["Lasers", "Substrates"])
+    _add_with_subs(temp_vault, "LITE", "Lumentum", ["Lasers"])
+    _add_with_subs(temp_vault, "AXTI", "AXT", ["Substrates"])
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    moc = (
+        temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    ).read_text()
+    # Lasers declared first → must render before Substrates even though
+    # alphabetical order would put Substrates last anyway.
+    assert moc.index("### Lasers") < moc.index("### Substrates")
+
+
+def test_sync_alphabetical_within_subsection(temp_vault: Path) -> None:
+    _declare_subsectors(temp_vault, "Photonics", ["Lasers"])
+    # Add in non-alphabetical order
+    _add_with_subs(temp_vault, "LITE", "Lumentum", ["Lasers"])
+    _add_with_subs(temp_vault, "COHR", "Coherent", ["Lasers"])
+    _add_with_subs(temp_vault, "MIELY", "Mitsubishi Electric", ["Lasers"])
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    moc = (
+        temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    ).read_text()
+    # Sorted alphabetically by folder name: Coherent, Lumentum, Mitsubishi
+    p_c = moc.index("Coherent (COHR)")
+    p_l = moc.index("Lumentum (LITE)")
+    p_m = moc.index("Mitsubishi Electric (MIELY)")
+    assert p_c < p_l < p_m
+
+
+def test_sync_multimembership_renders_in_every_subsection(
+    temp_vault: Path,
+) -> None:
+    _declare_subsectors(
+        temp_vault, "Photonics", ["Lasers", "Optical components & engines"]
+    )
+    _add_with_subs(
+        temp_vault,
+        "LITE",
+        "Lumentum",
+        ["Lasers", "Optical components & engines"],
+    )
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    moc = (
+        temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    ).read_text()
+    # The wiki link should appear under both H3 sub-sections.
+    assert moc.count("[[Lumentum (LITE)]]") == 2
+    # And both H3 headings must be present.
+    assert "### Lasers" in moc
+    assert "### Optical components & engines" in moc
+
+
+def test_sync_uncategorized_at_bottom_only_if_needed(temp_vault: Path) -> None:
+    _declare_subsectors(temp_vault, "Photonics", ["Lasers"])
+
+    # Case 1: every hub is categorized → no Uncategorized heading
+    _add_with_subs(temp_vault, "LITE", "Lumentum", ["Lasers"])
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    moc = (
+        temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    ).read_text()
+    assert "### Uncategorized" not in moc
+
+    # Case 2: add a hub WITHOUT subsectors → Uncategorized appears at the bottom
+    _add_with_subs(temp_vault, "AVGO", "Broadcom", None)
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    moc = (
+        temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    ).read_text()
+    assert "### Uncategorized" in moc
+    # Bottom = after the user-declared sub-section
+    assert moc.index("### Lasers") < moc.index("### Uncategorized")
+    # Broadcom appears in Uncategorized
+    assert "[[Broadcom (AVGO)]]" in moc
+
+
+def test_sync_empty_subsection_skipped(temp_vault: Path) -> None:
+    """Sub-section with zero matching hubs is suppressed entirely."""
+    _declare_subsectors(temp_vault, "Photonics", ["Lasers", "Foundries"])
+    _add_with_subs(temp_vault, "LITE", "Lumentum", ["Lasers"])
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    moc = (
+        temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    ).read_text()
+    assert "### Lasers" in moc
+    assert "### Foundries" not in moc
+
+
+def test_sync_unknown_subsector_aborts_with_diagnostic(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A bad subsector value triggers a hard error, no MOC files written,
+    non-zero exit code."""
+    _declare_subsectors(temp_vault, "Photonics", ["Lasers", "Foundries"])
+    # Create a hub directly on disk with an out-of-list subsector value.
+    folder = temp_vault / "Investing" / "Photonics" / "Bogus (BOG)"
+    folder.mkdir(parents=True)
+    (folder / "Bogus (BOG).md").write_text(
+        "---\ntype: moc\nsubsectors:\n  - Spaceships\n---\n\n# Bogus (BOG)\n",
+        encoding="utf-8",
+    )
+    moc_path = temp_vault / "Investing" / "Photonics" / "moc - Photonics.md"
+    before = moc_path.read_text()
+
+    capsys.readouterr()
+    rc = sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    out = capsys.readouterr().out
+
+    assert rc != 0
+    assert "Spaceships" in out
+    assert "not in Photonics" in out
+    assert "aborted" in out.lower()
+    # No mutation of the sector MOC
+    assert moc_path.read_text() == before
+
+
+def test_sync_collects_all_errors_before_abort(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Multiple bad values across multiple hubs all surface in one run."""
+    _declare_subsectors(temp_vault, "Photonics", ["Lasers", "Foundries"])
+    for ticker, bad in [("BOG1", "Spaceships"), ("BOG2", "Submarines")]:
+        folder = temp_vault / "Investing" / "Photonics" / f"Bogus ({ticker})"
+        folder.mkdir(parents=True)
+        (folder / f"Bogus ({ticker}).md").write_text(
+            f"---\ntype: moc\nsubsectors:\n  - {bad}\n---\n\n# Bogus ({ticker})\n",
+            encoding="utf-8",
+        )
+
+    capsys.readouterr()
+    rc = sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    out = capsys.readouterr().out
+
+    assert rc != 0
+    assert "Spaceships" in out
+    assert "Submarines" in out
+    assert "2 error" in out  # summary footer mentions count
+
+
+def test_sync_fuzzy_match_in_error(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Typo near a real value triggers a 'Did you mean ...' hint."""
+    _declare_subsectors(temp_vault, "Photonics", ["Lasers", "Foundries"])
+    folder = temp_vault / "Investing" / "Photonics" / "Bogus (BOG)"
+    folder.mkdir(parents=True)
+    (folder / "Bogus (BOG).md").write_text(
+        "---\ntype: moc\nsubsectors:\n  - Lazers\n---\n\n# Bogus (BOG)\n",
+        encoding="utf-8",
+    )
+
+    capsys.readouterr()
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    out = capsys.readouterr().out
+    assert "Did you mean 'Lasers'" in out
+
+
+def test_sync_no_close_match_omits_did_you_mean(
+    temp_vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Totally unrelated bad value does NOT get a misleading suggestion."""
+    _declare_subsectors(temp_vault, "Photonics", ["Lasers", "Foundries"])
+    folder = temp_vault / "Investing" / "Photonics" / "Bogus (BOG)"
+    folder.mkdir(parents=True)
+    (folder / "Bogus (BOG).md").write_text(
+        "---\ntype: moc\nsubsectors:\n  - Quantum Computing\n---\n\n# Bogus (BOG)\n",
+        encoding="utf-8",
+    )
+
+    capsys.readouterr()
+    sync_run(temp_vault, sector_filter="Photonics", dry_run=False)
+    out = capsys.readouterr().out
+    assert "Quantum Computing" in out
+    assert "Did you mean" not in out
